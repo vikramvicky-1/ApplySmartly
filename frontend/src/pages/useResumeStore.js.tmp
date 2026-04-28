@@ -1,0 +1,193 @@
+import { create } from 'zustand';
+import axios from 'axios';
+
+const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000/api';
+
+const useResumeStore = create((set, get) => ({
+  resume: {
+    personalInfo: { name: '', email: '', phone: '', linkedin: '', github: '', portfolio: '' },
+    summary: '',
+    skills: { languages: [], frontend: [], backend: [], tools: [], softSkills: [] },
+    experience: [],
+    education: [],
+    projects: []
+  },
+  // workingResume is the ephemeral version used for tailoring/editing
+  workingResume: null, 
+  resumeId: null,
+  isSaving: false,
+  isOptimizing: false,
+  atsScore: 0,
+  previousAtsScore: null,
+  atsDetails: null,
+  proposedData: null,
+  undoHistory: [],
+
+  // Persist working resume to local storage for the current session/job
+  persistWorkingResume: (jobId, data) => {
+    if (!jobId || !data) return;
+    const resumeId = get().resumeId;
+    localStorage.setItem(`working_${resumeId}_${jobId}`, JSON.stringify(data));
+  },
+
+  fetchLatestResume: async () => {
+    try {
+      const res = await axios.get(`${API_URL}/resume`, {
+        headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }
+      });
+      if (res.data?.success && res.data.data) {
+        const resumeData = res.data.data;
+        set({ 
+          resume: resumeData.data, 
+          resumeId: resumeData._id,
+          atsScore: resumeData.atsScore || 0
+        });
+        
+        // After fetching original, check if there's a working copy for current job
+        const currentJobId = localStorage.getItem('activeJobId');
+        if (currentJobId) {
+          const stored = localStorage.getItem(`working_${resumeData._id}_${currentJobId}`);
+          if (stored) {
+            set({ workingResume: JSON.parse(stored) });
+          } else {
+            set({ workingResume: JSON.parse(JSON.stringify(resumeData.data)) });
+          }
+        } else {
+          set({ workingResume: JSON.parse(JSON.stringify(resumeData.data)) });
+        }
+      }
+    } catch (err) {
+      console.error("Fetch latest resume error", err);
+    }
+  },
+
+  updateResumeField: (section, field, value, index = null) => {
+    const { workingResume, resumeId } = get();
+    if (!workingResume) return;
+
+    const newWorking = { ...workingResume };
+    
+    if (index !== null) {
+      newWorking[section][index][field] = value;
+    } else if (field) {
+      newWorking[section][field] = value;
+    } else {
+      newWorking[section] = value;
+    }
+
+    set({ workingResume: newWorking });
+
+    // Persist to local storage
+    const currentJobId = localStorage.getItem('activeJobId');
+    if (currentJobId && resumeId) {
+      localStorage.setItem(`working_${resumeId}_${currentJobId}`, JSON.stringify(newWorking));
+    }
+  },
+
+  // Manual save to DB (User wants to update their core resume)
+  saveResume: async (jobId) => {
+    const { workingResume, resumeId } = get();
+    if (!resumeId) return;
+
+    set({ isSaving: true });
+    try {
+      const res = await axios.post(`${API_URL}/resume`, {
+        resumeId,
+        data: workingResume,
+        jobId
+      }, {
+        headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }
+      });
+      
+      if (res.data.success) {
+        set({ 
+          resume: res.data.data.data, 
+          atsScore: res.data.data.atsScore,
+          atsDetails: res.data.data.atsDetails
+        });
+      }
+    } catch (err) {
+      console.error("Save resume error", err);
+    } finally {
+      set({ isSaving: false });
+    }
+  },
+
+  requestOptimization: async (jobId) => {
+    const { resumeId, resume } = get();
+    if (!resumeId || !jobId) return;
+
+    set({ isOptimizing: true, proposedData: null });
+    try {
+      const res = await axios.post(`${API_URL}/resume/optimize`, {
+        resumeId,
+        jobId
+      }, {
+        headers: { Authorization: `Bearer ${localStorage.getItem('token')}` }
+      });
+
+      if (res.data.success) {
+        set({ 
+          proposedData: res.data.proposed,
+          previousAtsScore: get().atsScore
+        });
+        // We'll calculate a preview score if possible or just wait for acceptance
+      }
+    } catch (err) {
+      console.error("Optimization error", err);
+    } finally {
+      set({ isOptimizing: false });
+    }
+  },
+
+  acceptAllProposed: () => {
+    const { workingResume, proposedData, resumeId } = get();
+    if (!proposedData || !workingResume) return;
+
+    // Push current working copy to undo history
+    set(state => ({
+      undoHistory: [...state.undoHistory, JSON.parse(JSON.stringify(workingResume))],
+      workingResume: proposedData,
+      proposedData: null
+    }));
+
+    // Update localStorage
+    const currentJobId = localStorage.getItem('activeJobId');
+    if (currentJobId && resumeId) {
+      localStorage.setItem(`working_${resumeId}_${currentJobId}`, JSON.stringify(proposedData));
+    }
+  },
+
+  rejectProposed: () => {
+    set({ proposedData: null });
+  },
+
+  undoChange: () => {
+    const { undoHistory, resumeId } = get();
+    if (undoHistory.length === 0) return;
+
+    const previous = undoHistory[undoHistory.length - 1];
+    set(state => ({
+      workingResume: previous,
+      undoHistory: state.undoHistory.slice(0, -1)
+    }));
+
+    // Update localStorage
+    const currentJobId = localStorage.getItem('activeJobId');
+    if (currentJobId && resumeId) {
+      localStorage.setItem(`working_${resumeId}_${currentJobId}`, JSON.stringify(previous));
+    }
+  },
+
+  resetToOriginal: () => {
+    const { resume, resumeId } = get();
+    set({ workingResume: JSON.parse(JSON.stringify(resume)), undoHistory: [] });
+    
+    const currentJobId = localStorage.getItem('activeJobId');
+    if (currentJobId && resumeId) {
+      localStorage.removeItem(`working_${resumeId}_${currentJobId}`);
+    }
+  }
+}));
+
+export default useResumeStore;
